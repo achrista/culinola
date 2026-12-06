@@ -52,7 +52,7 @@ const broker = await startBroker();
 config.sources.find((source) => source.id === 'mqtt').config.url = broker.url;
 writeFileSync(configFile, JSON.stringify(config, null, 2));
 writeFileSync(join(target, 'secrets.json'), JSON.stringify({ merkio: merkio.account, mqtt: broker.account }, null, 2));
-// Homematic: eine Platzhalter-Zentrale mit Schalter, Rollladen und Wandthermostat.
+// Homematic: eine Platzhalter-Zentrale mit Schalter, Rollladen und Wandthermostat, dazu Systemvariablen, ein Programm und ein Gerät von CUxD.
 const { startStandIn: startCcu } = await import('../plugins/connector-homematic/src/standin.ts');
 const ccu = await startCcu();
 Object.assign(config.sources.find((source) => source.id === 'homematic').config, { host: ccu.host, interfaces: [{ name: 'alle', port: ccu.port }], regaPort: ccu.port });

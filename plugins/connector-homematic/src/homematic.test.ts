@@ -1,7 +1,7 @@
 import { type DatapointUpdate, type DatapointValue, InvalidInput, type PluginContext } from '@culinola/sdk';
 import { afterEach, describe, expect, it } from 'vitest';
 import plugin from './index.ts';
-import { channelsFrom, descriptionKey, fromText, paramsFrom, parseNames, parseValues, pointId, pointsOf, toRpc, toValue } from './model.ts';
+import { channelsFrom, descriptionKey, fromText, OBJECTS_SCRIPT, paramsFrom, parseNames, parseValues, pointId, pointsOf, regaPointsFrom, toRpc, toValue, valuesScript, writeScript, written } from './model.ts';
 import { startStandIn, type StandIn } from './standin.ts';
 import { decodeBytes, decodeCall, decodeResponse, encodeCall, encodeFault, encodeResponse, RpcDouble, RpcFault } from './xmlrpc.ts';
 
@@ -119,8 +119,15 @@ describe('Geräte und Werte der Zentrale', () => {
   });
 
   it('liest den Stand aller Werte aus einer Antwort der Logikschicht', () => {
-    const values = parseValues('Anwesenheit\ttrue\r\nBidCos-RF.NEQ1:1.STATE\ttrue\r\nHmIP-RF.0011A:4.LEVEL\t0.500000\r\nBidCos-RF.BidCoS-RF:4.LEVEL\t\r\nAL-NEQ1:0.DEVICE_UNREACH\tfalse\r\nohne Tabulator\r\n<xml><n>X.NEQ9:1.STATE\ttrue</n></xml>');
-    expect([...values]).toEqual([['NEQ1.1.STATE', 'true'], ['0011A.4.LEVEL', '0.500000'], ['BidCoS-RF.4.LEVEL', '']]);
+    const M = '\n\t~';
+    const answer = parseValues(`${M}now\t1765000000${M}Anwesenheit\ttrue${M}BidCos-RF.NEQ1:1.STATE\ttrue${M}HmIP-RF.0011A:4.LEVEL\t0.500000${M}BidCos-RF.BidCoS-RF:4.LEVEL\t${M}AL-NEQ1:0.DEVICE_UNREACH\tfalse${M}ohne Tabulator${M}sysvar.1003\tzwei\r\nZeilen\tmit Tab${M}CUxD.CUX2801001:1.STATE\tfalse${M}end\r\n<xml>${M}X.NEQ9:1.STATE\ttrue</xml>`);
+    expect(answer.complete).toBe(true);
+    expect(answer.now).toBe(1765000000);
+    // Der Text einer Systemvariable behält seine Zeilen und Tabulatoren; was hinter dem Ende steht, gehört nicht dazu
+    expect([...answer.values]).toEqual([['NEQ1.1.STATE', 'true'], ['0011A.4.LEVEL', '0.500000'], ['BidCoS-RF.4.LEVEL', ''], ['sysvar.1003', 'zwei\r\nZeilen\tmit Tab'], ['CUX2801001.1.STATE', 'false']]);
+    // Ohne Ende hat die Zentrale das Skript abgebrochen
+    expect(parseValues(`${M}now\t1${M}BidCos-RF.NEQ1:1.STATE\ttrue`).complete).toBe(false);
+    expect(fromText({ type: 'STRING', factor: 1 }, '')).toBe('');
     expect(fromText({ type: 'BOOL', factor: 1 }, 'true')).toBe(true);
     expect(fromText({ type: 'BOOL', factor: 1 }, 'false')).toBe(false);
     expect(fromText({ type: 'FLOAT', factor: 100 }, '0.500000')).toBe(50);
@@ -129,6 +136,62 @@ describe('Geräte und Werte der Zentrale', () => {
     expect(fromText({ type: 'STRING', factor: 1 }, 'frei')).toBe('frei');
     // Kein Stand und Unlesbares ergeben keinen Wert
     for (const [type, text] of [['FLOAT', ''], ['BOOL', 'vielleicht'], ['INTEGER', 'viel']] as const) expect(fromText({ type, factor: 1 }, text), text).toBeUndefined();
+  });
+
+  it('fragt mit Zeitstempel nur nach dem seither Gemeldeten', () => {
+    const delta = valuesScript(1765000000.7);
+    expect(delta).toContain('integer since = 1765000000;');
+    expect(delta).toContain('if (d.Timestamp().ToInteger() >= since) { Write(');
+    expect(delta).toContain('if (s.Timestamp().ToInteger() >= since) { Write(');
+    expect(delta).toContain('system.Date("%F %T").ToTime().ToInteger()');
+    // Ohne Zeitstempel ohne jede Bedingung – und immer mit der Marke für das Ende
+    const all = valuesScript();
+    expect(all).not.toMatch(/Timestamp|since/);
+    for (const script of [delta, all, OBJECTS_SCRIPT]) expect(script.endsWith('Write("\\n\\t~" # "end");'), script).toBe(true);
+    // Die Geräte der Geräteschnittstellen fragt das Skript für die übrigen Objekte nicht mit ab
+    expect(OBJECTS_SCRIPT).toContain('(n.Find("HmIP-RF.") != 0)');
+  });
+
+  it('macht aus Systemvariablen, Programmen und Geräten anderer Schnittstellen Datenpunkte', () => {
+    const M = '\n\t~';
+    const output = [
+      'dp\t2\t2\t7\t\t\tCUxD.CUX2801001:1.STATE',
+      'dp\t2\t2\t2\t\t\tCUxD.CUX2801001:1.PRESS_SHORT',
+      'dp\t4\t0\t7\t100%\t\tVirtualDevices.INT0000001:1.LEVEL',
+      'dp\t2\t2\t5\t\t\tAL-NEQ1:0.DEVICE_UNREACH',
+      'sysvar\t1001\t2\t2\t\t\tPost im Briefkasten',
+      'sysvar\t1002\t16\t29\t\tkeine;Gelber Sack\tMülltonne',
+      'sysvar\t1004\t4\t0\tmm\t\tRegen\theute',
+      'sysvar\tx\t2\t2\t\t\tkaputt',
+      'program\t2001\tRollläden runter',
+    ].map((record) => M + record).join('') + `${M}end<xml></xml>`;
+    const { points, complete } = regaPointsFrom(output, new Map([['CUX2801001:1', 'Gartenpumpe']]));
+    expect(complete).toBe(true);
+    expect(points.map((point) => [point.id, point.label, point.type, point.writable, point.unit, point.factor, point.valueList, point.rega])).toEqual([
+      ['CUX2801001.1.STATE', 'Gartenpumpe', 'BOOL', true, undefined, 1, undefined, 'CUxD.CUX2801001:1'],
+      ['INT0000001.1.LEVEL', 'INT0000001:1 LEVEL', 'FLOAT', true, '%', 100, undefined, 'VirtualDevices.INT0000001:1'],
+      ['sysvar.1001', 'Post im Briefkasten', 'BOOL', true, undefined, 1, undefined, '1001'],
+      ['sysvar.1002', 'Mülltonne', 'ENUM', true, undefined, 1, ['keine', 'Gelber Sack'], '1002'],
+      ['sysvar.1004', 'Regen\theute', 'FLOAT', true, 'mm', 1, undefined, '1004'],
+      ['program.2001', 'Rollläden runter', 'PROGRAM', true, undefined, 1, undefined, '2001'],
+    ]);
+    expect(regaPointsFrom(`${M}program\t1\tx`, new Map()).complete).toBe(false);
+  });
+
+  it('setzt über die Logikschicht und führt Programme aus', () => {
+    const sysvar = (type: string, valueList?: string[]) => ({ id: 'sysvar.7', key: 'VALUE', type, factor: 1, writable: true, rega: '7', ...(valueList ? { valueList } : {}) });
+    expect(writeScript(sysvar('BOOL'), true)).toMatch(/^var o = dom\.GetObject\(7\); if \(o\) \{ o\.State\(true\);/);
+    expect(writeScript(sysvar('ENUM', ['keine', 'Gelber Sack']), 'Gelber Sack')).toContain('o.State(1);');
+    expect(writeScript(sysvar('FLOAT'), 2.25)).toContain('o.State(2.25);');
+    expect(writeScript(sysvar('STRING'), 'Er sagt "Hallo" \\ Küche\nzweite Zeile')).toContain('o.State("Er sagt \\"Hallo\\" \\\\ Küche\\nzweite Zeile");');
+    const level = { id: 'INT1.1.LEVEL', key: 'LEVEL', type: 'FLOAT', factor: 100, writable: true, rega: 'VirtualDevices.INT1:1' };
+    expect(writeScript(level, 30)).toContain('dom.GetObject("VirtualDevices.INT1:1.LEVEL"); if (o) { o.State(0.3);');
+    expect(writeScript(level, 'stop')).toContain('dom.GetObject("VirtualDevices.INT1:1.STOP"); if (o) { o.State(true);');
+    expect(writeScript({ id: 'program.2001', key: 'PROGRAM', type: 'PROGRAM', factor: 1, writable: true, rega: '2001' }, true)).toMatch(/^var o = dom\.GetObject\(2001\); if \(o\) \{ o\.ProgramExecute\(\);/);
+    expect(() => writeScript({ ...level, writable: false }, 30)).toThrow(InvalidInput);
+    expect(() => writeScript(sysvar('BOOL'), 'vielleicht')).toThrow(InvalidInput);
+    expect(written('\n\t~ok\n\t~end<xml></xml>')).toBe(true);
+    expect(written('\n\t~end<xml></xml>')).toBe(false);
   });
 
   it('liest die Namen der Kanäle aus der Antwort der Logikschicht', () => {
@@ -209,6 +272,63 @@ describe('Konnektor an der Zentrale', () => {
     // Auslöser und nur Schreibbares sind keine Datenpunkte
     for (const id of ['NEQ0000001.1.INSTALL_TEST', 'NEQ0000001.1.ON_TIME', '00111A0000BBBB.4.STOP']) expect(hm.datapoints.has(id), id).toBe(false);
     expect(hm.warnings).toEqual([]);
+  });
+
+  it('liest Systemvariablen, Programme und Geräte von CUxD über die Logikschicht', async () => {
+    ccu = await startStandIn();
+    const hm = start();
+    await until(() => hm.value('state') === 'ok' && hm.datapoints.has('sysvar.1004'), 'eingelesen');
+    expect(hm.datapoints.get('CUX2801001.1.STATE')).toMatchObject({ value: false, label: 'Gartenpumpe', writable: true });
+    expect(hm.datapoints.has('CUX2801001.1.PRESS_SHORT')).toBe(false);
+    expect(hm.datapoints.get('sysvar.1001')).toMatchObject({ value: false, label: 'Post im Briefkasten', writable: true });
+    expect(hm.datapoints.get('sysvar.1002')).toMatchObject({ value: 'keine', label: 'Mülltonne' });
+    expect(hm.datapoints.get('sysvar.1003')).toMatchObject({ value: 'Hintertür offen', label: 'Hinweis' });
+    expect(hm.datapoints.get('sysvar.1004')).toMatchObject({ value: 1.5, unit: 'mm' });
+    expect(hm.datapoints.get('program.2001')).toMatchObject({ value: false, label: 'Rollläden runter', writable: true });
+    expect(hm.warnings).toEqual([]);
+
+    // In der Zentrale ändert ein Programm eine Systemvariable
+    ccu.setRega('sysvar.1001', true);
+    await until(() => hm.value('sysvar.1001') === true, 'Post da');
+
+    await hm.command('sysvar.1002', 'Gelber Sack');
+    expect(ccu.regaWritten.at(-1)).toEqual({ object: '1002', value: '1' });
+    await until(() => hm.value('sysvar.1002') === 'Gelber Sack', 'Mülltonne gesetzt');
+    await hm.command('sysvar.1003', 'Tür "hinten" zu');
+    await until(() => hm.value('sysvar.1003') === 'Tür "hinten" zu', 'Text gesetzt');
+    await hm.command('CUX2801001.1.STATE', true);
+    expect(ccu.regaWritten.at(-1)).toEqual({ object: '"CUxD.CUX2801001:1.STATE"', value: 'true' });
+    await until(() => hm.value('CUX2801001.1.STATE') === true, 'Gartenpumpe an');
+    await hm.command('program.2001', true);
+    expect(ccu.regaWritten.at(-1)).toEqual({ object: '2001', value: '' });
+    await expect(hm.command('sysvar.1001', 'vielleicht')).rejects.toBeInstanceOf(InvalidInput);
+  });
+
+  it('fragt nur nach dem, was sich seit der letzten Abfrage getan hat', async () => {
+    ccu = await startStandIn();
+    const hm = start();
+    await until(() => hm.value('state') === 'ok' && hm.datapoints.has('sysvar.1004'), 'eingelesen');
+    // Später: Was vor mehr als einer Sekunde gemeldet wurde, nennt die Zentrale nicht mehr
+    ccu.advance(10);
+    const calls = ccu.calls.get('rega')!;
+    await until(() => ccu.calls.get('rega')! > calls + 2, 'weitere Abfragen');
+    expect(ccu.lastValueCount()).toBe(0);
+    ccu.set('00222B0000CCCC:1', 'HUMIDITY', 64);
+    ccu.setRega('sysvar.1003', 'Post ist da');
+    await until(() => hm.value('00222B0000CCCC.1.HUMIDITY') === 64 && hm.value('sysvar.1003') === 'Post ist da', 'Änderungen angekommen');
+    expect(ccu.lastValueCount()).toBeLessThanOrEqual(2);
+    expect(hm.warnings).toEqual([]);
+  });
+
+  it('fragt jedes Mal alles ab, wenn die Logikschicht keine Zeitstempel kennt', async () => {
+    ccu = await startStandIn();
+    ccu.setNoTimestamps(true);
+    const hm = start();
+    await until(() => hm.value('state') === 'ok' && hm.value('sysvar.1002') === 'keine', 'eingelesen');
+    expect(hm.warnings.join(' ')).toMatch(/keine Zeitstempel/);
+    ccu.setRega('sysvar.1001', true);
+    await until(() => hm.value('sysvar.1001') === true, 'Änderung trotzdem angekommen');
+    expect(hm.warnings).toHaveLength(1);
   });
 
   it('schaltet, fährt und bemerkt Änderungen am Gerät bei der nächsten Abfrage', async () => {

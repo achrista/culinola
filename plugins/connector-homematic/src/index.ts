@@ -1,5 +1,5 @@
 import { definePlugin, type DatapointValue, InvalidInput, explain } from '@culinola/sdk';
-import { type Channel, channelsFrom, descriptionKey, fromText, NAMES_SCRIPT, type Param, paramsFrom, parseNames, parseValues, type Point, pointId, pointsOf, toRpc, toValue, VALUES_SCRIPT } from './model.ts';
+import { type Channel, channelsFrom, descriptionKey, fromText, NAMES_SCRIPT, OBJECTS_SCRIPT, type Param, paramsFrom, parseNames, parseValues, type Point, pointId, pointsOf, regaPointsFrom, toRpc, toValue, valuesScript, writeScript, written } from './model.ts';
 import { decodeBytes, decodeResponse, encodeCall, type RpcDouble, RpcFault, type RpcValue } from './xmlrpc.ts';
 
 /** Ein Zugang der Zentrale zu einer Gerätefamilie. */
@@ -36,8 +36,12 @@ const PARALLEL = 2;
  * Homematic über die Zentrale (CCU2, CCU3, RaspberryMatic) – ohne Zusatzsoftware dort. Geräte und Werte liest
  * Culinola über die Geräteschnittstellen der Zentrale (XML-RPC, je eine für klassische und für IP-Geräte).
  *
+ * Was die Geräteschnittstellen nicht kennen – Geräte von CUxD, die virtuellen Geräte von Homematic IP,
+ * Systemvariablen und Programme –, liest Culinola über die Logikschicht der Zentrale und setzt es auch dort.
+ *
  * Die Werte werden in festem Abstand abgefragt – in einem einzigen Aufruf an die Logikschicht der Zentrale, die
- * den Stand aller Geräte ohnehin mitführt. Ist sie nicht erreichbar, fragt Culinola Kanal für Kanal und seltener. Die Zentrale könnte Änderungen auch von sich aus melden; dazu
+ * den Stand aller Geräte ohnehin mitführt. Sie nennt dabei nur, was sich seit der letzten Abfrage getan hat; der
+ * ganze Stand kommt nach jedem Einlesen der Geräteliste. Ist sie nicht erreichbar, fragt Culinola Kanal für Kanal und seltener. Die Zentrale könnte Änderungen auch von sich aus melden; dazu
  * müsste sie Culinola erreichen, und gelingt ihr das nicht – falsche Adresse, Firewall –, bleibt ihre
  * Geräteschnittstelle hängen und im ganzen Haus lässt sich nichts mehr schalten. Dieses Risiko geht der
  * Konnektor nicht ein: Er baut alle Verbindungen selbst auf und meldet sich nirgends an.
@@ -46,12 +50,12 @@ export default definePlugin<Config>({
   id: 'connector-homematic',
   name: { de: 'Homematic', en: 'Homematic' },
   text: { de: 'Geräte einer Zentrale CCU2, CCU3 oder RaspberryMatic.', en: 'Devices of a CCU2, CCU3 or RaspberryMatic.' },
-  help: { de: 'Adresse der Zentrale: nur Name oder IP-Adresse, ohne http:// – etwa 192.168.178.9.\nGerätefamilien und Ports: leer lassen. Dann liest Culinola klassische Geräte (rf) und Homematic IP (ip) über die üblichen Ports.\nIn der Zentrale müssen die Zugriffe erlaubt sein: Einstellungen → Systemsteuerung → Firewall, dort „XML-RPC API“ und „Remote HomeMatic-Script API“ auf Vollzugriff oder eingeschränkt mit der Adresse dieses Rechners.\nBenutzername und Kennwort: nur eintragen, wenn in der Zentrale unter Sicherheit die Authentifizierung eingeschaltet ist.\nNach dem Speichern dauert das Einlesen einige Sekunden. Unter „Meldungen der Quelle“ steht dann, wie viele Kanäle und Datenpunkte gefunden wurden – oder warum die Zentrale nicht erreichbar ist.', en: 'Address of the CCU: just name or IP address, without http:// – such as 192.168.178.9.\nDevice families and ports: leave empty. Culinola then reads classic devices (rf) and Homematic IP (ip) via the usual ports.\nThe CCU must allow the access: Settings → Control panel → Firewall, set “XML-RPC API” and “Remote HomeMatic-Script API” to full access or restricted with the address of this computer.\nUser name and password: only enter them if authentication is switched on in the security settings of the CCU.\nAfter saving, reading takes a few seconds. “Messages of the source” then tells how many channels and datapoints were found – or why the CCU cannot be reached.' },
+  help: { de: 'Adresse der Zentrale: nur Name oder IP-Adresse, ohne http:// – etwa 192.168.178.9.\nGerätefamilien und Ports: leer lassen. Dann liest Culinola klassische Geräte (rf) und Homematic IP (ip) über die üblichen Ports.\nIn der Zentrale müssen die Zugriffe erlaubt sein: Einstellungen → Systemsteuerung → Firewall, dort „XML-RPC API“ und „Remote HomeMatic-Script API“ auf Vollzugriff oder eingeschränkt mit der Adresse dieses Rechners.\nBenutzername und Kennwort: nur eintragen, wenn in der Zentrale unter Sicherheit die Authentifizierung eingeschaltet ist.\nNach dem Speichern dauert das Einlesen einige Sekunden. Unter „Meldungen der Quelle“ steht dann, wie viele Kanäle und Datenpunkte gefunden wurden – oder warum die Zentrale nicht erreichbar ist.\nSystemvariablen, Programme und Geräte von CUxD kommen über die Logikschicht (Remote HomeMatic-Script API) dazu – sie heißen sysvar.…, program.… und nach ihrer Adresse.', en: 'Address of the CCU: just name or IP address, without http:// – such as 192.168.178.9.\nDevice families and ports: leave empty. Culinola then reads classic devices (rf) and Homematic IP (ip) via the usual ports.\nThe CCU must allow the access: Settings → Control panel → Firewall, set “XML-RPC API” and “Remote HomeMatic-Script API” to full access or restricted with the address of this computer.\nUser name and password: only enter them if authentication is switched on in the security settings of the CCU.\nAfter saving, reading takes a few seconds. “Messages of the source” then tells how many channels and datapoints were found – or why the CCU cannot be reached.\nSystem variables, programs and CUxD devices come via the logic layer (Remote HomeMatic-Script API) – named sysvar.…, program.… and after their address.' },
   settings: [
     { key: 'host', type: 'text', label: { de: 'Adresse der Zentrale', en: 'Address of the CCU' }, placeholder: '192.168.178.9' },
     { key: 'interfaces', type: 'tags', label: { de: 'Gerätefamilien', en: 'Device families' }, hint: { de: 'rf (klassisch), ip (Homematic IP), wired; leer gilt rf und ip.', en: 'rf (classic), ip (Homematic IP), wired; empty means rf and ip.' } },
     { key: 'pollSeconds', type: 'number', label: { de: 'Abfrage alle … Sekunden', en: 'Poll every … seconds' }, min: 1, max: 3600, placeholder: 5 },
-    { key: 'regaPort', type: 'number', label: { de: 'Port der Logikschicht', en: 'Port of the logic layer' }, hint: { de: 'Sie kennt die Namen und nennt alle Werte in einem Zug; 0 verzichtet darauf.', en: 'It knows the names and delivers all values at once; 0 does without it.' }, min: 0, max: 65535, placeholder: 8181 },
+    { key: 'regaPort', type: 'number', label: { de: 'Port der Logikschicht', en: 'Port of the logic layer' }, hint: { de: 'Sie kennt die Namen, Systemvariablen, Programme und CUxD und nennt die Werte in einem Zug; 0 verzichtet darauf.', en: 'It knows the names, system variables, programs and CUxD and delivers the values at once; 0 does without it.' }, min: 0, max: 65535, placeholder: 8181 },
   ],
   secrets: [
     { key: 'username', label: { de: 'Benutzername', en: 'User name' }, hint: { de: 'Nur wenn die Zentrale eine Anmeldung verlangt.', en: 'Only if the CCU requires a login.' } },
@@ -154,7 +158,8 @@ export default definePlugin<Config>({
 
     /** Lässt die Logikschicht der Zentrale ein Skript ausführen und gibt dessen Ausgabe zurück. */
     const script = async (source: string): Promise<string> => {
-      const response = await fetch(`http://${config.host}:${config.regaPort}/tclrega.exe`, { method: 'POST', headers: auth, body: source, signal: AbortSignal.any([context.signal, AbortSignal.timeout(CALL_TIMEOUT_MS)]) });
+      // Die Logikschicht liest und schreibt ISO-8859-1 – auch Umlaute in einem gesetzten Text
+      const response = await fetch(`http://${config.host}:${config.regaPort}/tclrega.exe`, { method: 'POST', headers: auth, body: Buffer.from(source, 'latin1'), signal: AbortSignal.any([context.signal, AbortSignal.timeout(CALL_TIMEOUT_MS)]) });
       if (response.status === 401 || response.status === 403) throw new LoginRefused();
       if (!response.ok) throw new Error(`Antwort ${response.status}`);
       return Buffer.from(await response.arrayBuffer()).toString('latin1');
@@ -172,6 +177,25 @@ export default definePlugin<Config>({
         return new Map();
       }
     };
+
+    let objectsWarned = false;
+    /** Was nur die Logikschicht kennt: Geräte anderer Schnittstellen, Systemvariablen, Programme. */
+    const regaPoints = async (known: Map<string, string>): Promise<Point[]> => {
+      if (!config.regaPort) return [];
+      try {
+        const { points: found, complete } = regaPointsFrom(await script(OBJECTS_SCRIPT), known);
+        if (!complete) throw new Error('das Skript brach ab');
+        objectsWarned = false;
+        return found;
+      } catch (error) {
+        if (error instanceof LoginRefused) throw error;
+        if (!objectsWarned) log.warn(`Systemvariablen, Programme und Geräte von CUxD ließen sich nicht lesen (${explain(error)}) – es bleibt bei den Geräten der Geräteschnittstellen.`);
+        objectsWarned = true;
+        return [];
+      }
+    };
+    /** Wie viele Datenpunkte nur die Logikschicht kennt, je Art – für die Meldung nach dem Einlesen. */
+    let regaCounts = { devices: 0, sysvars: 0, programs: 0 };
 
     /** Liest, welche Geräte es gibt und was sie an Werten führen. */
     const discover = async () => {
@@ -196,16 +220,46 @@ export default definePlugin<Config>({
         }
         channels.set(entry.port, withValues);
       }
+      // Was eine Geräteschnittstelle schon kennt, bleibt bei ihr
+      const extra = (await regaPoints(known)).filter((point) => (points.get(point.id)?.port ?? 0) === 0);
+      regaCounts = { devices: 0, sysvars: 0, programs: 0 };
+      for (const point of extra) {
+        regaCounts[point.id.startsWith('sysvar.') ? 'sysvars' : point.id.startsWith('program.') ? 'programs' : 'devices']++;
+        const fresh = !points.has(point.id);
+        points.set(point.id, { ...point, port: 0 });
+        // Ein Programm hat keinen Stand; es wird nur ausgelöst
+        if (point.type === 'PROGRAM') values.set(point.id, false);
+        if (fresh) publish(point);
+      }
     };
 
-    /** Der Stand aller Werte in einem Aufruf an die Logikschicht. */
-    const pollAtOnce = async () => {
-      for (const [id, text] of parseValues(await script(VALUES_SCRIPT))) {
+    /**
+     * Ab wann die Logikschicht Änderungen nennen soll, nach ihrer eigenen Uhr; 0 heißt alles. `undefined`, wenn sie
+     * keine Zeitstempel kennt – dann nennt sie jedes Mal alles.
+     */
+    let since: number | undefined = 0;
+    /** Der Stand der Werte in einem Aufruf an die Logikschicht – seit der letzten Abfrage, wenn sie das kann. */
+    const readAtOnce = async () => {
+      const asked = since;
+      const answer = parseValues(await script(valuesScript(asked)));
+      if (!answer.complete || (asked !== undefined && answer.now === undefined)) {
+        if (asked === undefined) throw new Error('das Skript brach ab');
+        // Eine Logikschicht ohne Zeitstempel bricht das Skript ab – sie nennt künftig alles
+        log.warn('Die Logikschicht der Zentrale kennt keine Zeitstempel – Culinola fragt jedes Mal den ganzen Stand ab.');
+        since = undefined;
+        return readAtOnce();
+      }
+      for (const [id, text] of answer.values) {
         const point = points.get(id);
         const value = point ? fromText(point, text) : undefined;
         if (point && value !== undefined) take(point, value);
       }
+      // Eine Sekunde Überlappung: Was in derselben Sekunde wie die Antwort geschah, kommt beim nächsten Mal noch einmal
+      if (asked !== undefined && answer.now !== undefined && since !== undefined) since = Math.max(since, answer.now - 1);
     };
+    /** Läuft schon eine Abfrage, wartet ein zweiter Aufruf auf sie, statt eine eigene zu starten. */
+    let reading: Promise<void> | undefined;
+    const pollAtOnce = () => (reading ??= readAtOnce().finally(() => (reading = undefined)));
 
     /** Fragt den Stand Kanal für Kanal ab. Ein Gerät, das gerade nicht antwortet, hält die übrigen nicht auf. */
     const poll = async (all: boolean) => {
@@ -237,8 +291,9 @@ export default definePlugin<Config>({
         if (Date.now() - discovered > RELOAD_MS) {
           await discover();
           discovered = Date.now();
-          // Nach jedem neuen Einlesen bekommt die Logikschicht eine neue Gelegenheit
+          // Nach jedem neuen Einlesen bekommt die Logikschicht eine neue Gelegenheit und nennt einmal den ganzen Stand
           atOnce = config.regaPort > 0;
+          if (since !== undefined) since = 0;
         }
         const started = Date.now();
         let silent = 0;
@@ -262,8 +317,9 @@ export default definePlugin<Config>({
           wait = Math.max(wait, SLOW_POLL_MS);
         }
         setState('ok');
-        const line = `Zentrale ${config.host} eingelesen – ${config.interfaces.map((entry) => `${entry.name}: ${channels.get(entry.port)?.length ?? 0} Kanäle`).join(', ')}; ${points.size} Datenpunkte.`;
-        if (line !== announced) log.info(`${line}${silent ? ` ${silent} Kanäle antworten nicht.` : ''} ${atOnce ? 'Alle Werte kommen in einem Aufruf' : `Abgefragt werden ${[...channels.values()].reduce((sum, list) => sum + list.length, 0)} Kanäle einzeln`}; das dauert ${((Date.now() - started) / 1000).toFixed(1)} s und wird alle ${wait / 1000} s wiederholt.`);
+        const viaRega = [regaCounts.devices && `${regaCounts.devices} Gerätewerte anderer Schnittstellen`, regaCounts.sysvars && `${regaCounts.sysvars} Systemvariablen`, regaCounts.programs && `${regaCounts.programs} Programme`].filter(Boolean).join(', ');
+        const line = `Zentrale ${config.host} eingelesen – ${config.interfaces.map((entry) => `${entry.name}: ${channels.get(entry.port)?.length ?? 0} Kanäle`).join(', ')}${viaRega ? `; über die Logikschicht ${viaRega}` : ''}; ${points.size} Datenpunkte.`;
+        if (line !== announced) log.info(`${line}${silent ? ` ${silent} Kanäle antworten nicht.` : ''} ${atOnce ? (since === undefined ? 'Alle Werte kommen in einem Aufruf' : 'Die Änderungen kommen in einem Aufruf') : `Abgefragt werden ${[...channels.values()].reduce((sum, list) => sum + list.length, 0)} Kanäle einzeln`}; das dauert ${((Date.now() - started) / 1000).toFixed(1)} s und wird alle ${wait / 1000} s wiederholt.`);
         announced = line;
       } catch (error) {
         if (context.signal.aborted) return;
@@ -290,6 +346,19 @@ export default definePlugin<Config>({
     context.onCommand(async (id, value) => {
       const point = points.get(id);
       if (!point) throw new InvalidInput(`Der Datenpunkt "${id}" ist unbekannt.`);
+      if (point.rega !== undefined) {
+        // Was nur die Logikschicht kennt, setzt sie auch
+        if (!written(await script(writeScript(point, value)))) throw new InvalidInput(`Die Zentrale kennt "${point.label}" nicht mehr.`);
+        log.info(point.type === 'PROGRAM' ? `Programm „${point.label}“ ausgeführt.` : `„${point.label}“ gesetzt.`);
+        for (const delay of AFTER_COMMAND_MS) {
+          const pending = setTimeout(() => {
+            followUps.delete(pending);
+            if (atOnce) void pollAtOnce().catch(() => undefined);
+          }, delay);
+          followUps.add(pending);
+        }
+        return;
+      }
       const target = toRpc(point, value);
       // Fahren hält über einen eigenen Wert des Kanals an; sonst muss der Datenpunkt selbst schreibbar sein
       if (target.key === point.key && !point.writable) throw new InvalidInput(`Der Datenpunkt "${id}" lässt sich nicht setzen.`);

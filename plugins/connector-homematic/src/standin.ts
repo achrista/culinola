@@ -5,7 +5,9 @@ import { decodeCall, encodeFault, encodeResponse, type RpcValue } from './xmlrpc
 /**
  * Ein Platzhalter für eine Homematic-Zentrale, nur für Tests und die Testinstanz: Er beantwortet die Aufrufe,
  * die der Konnektor benutzt – Geräteliste, Beschreibungen, Werte, Setzen. Drei erfundene Geräte: ein Schalter, ein Rollladen, ein Wandthermostat.
- * Die Namen liefert er unter derselben Adresse, unter der die echte Zentrale ihre Logikschicht anbietet.
+ * Unter derselben Adresse spielt er auch die Logikschicht: Namen, Stand aller Werte mit Zeitstempeln, dazu ein
+ * Gerät von CUxD, vier Systemvariablen und ein Programm, die nur sie kennt. Ihre Skripte führt er nicht aus – er
+ * erkennt sie an ihren Merkmalen.
  */
 export interface StandIn {
   host: string;
@@ -24,8 +26,30 @@ export interface StandIn {
   written: { address: string; key: string; value: RpcValue }[];
   /** Verlangt ab jetzt Benutzer und Kennwort. */
   requireLogin(username: string, password: string): void;
+  /** Ändert, was nur die Logikschicht kennt – "sysvar.1001" oder "CUxD.CUX2801001:1.STATE". */
+  setRega(name: string, value: RegaValue): void;
+  /** Was über die Logikschicht gesetzt oder ausgeführt wurde: Objekt und Ausdruck, wie sie im Skript standen. */
+  regaWritten: { object: string; value: string }[];
+  /** Wie viele Werte die letzte Abfrage aller Werte nannte. */
+  lastValueCount(): number;
+  /** Stellt die Uhr der Zentrale vor. */
+  advance(seconds: number): void;
+  /** Spielt eine Logikschicht, die keine Zeitstempel kennt und solche Skripte abbricht. */
+  setNoTimestamps(none: boolean): void;
   close(): Promise<void>;
 }
+
+type RegaValue = boolean | number | string;
+/** Was nur die Logikschicht kennt; `name` ist bei Systemvariablen ihr Name, bei Gerätewerten der Name des Werts. */
+const REGA: { name: string; id?: number; valueType: number; subType: number; operations?: number; unit?: string; list?: string; value: RegaValue }[] = [
+  { name: 'CUxD.CUX2801001:1.STATE', valueType: 2, subType: 2, operations: 7, value: false },
+  { name: 'CUxD.CUX2801001:1.PRESS_SHORT', valueType: 2, subType: 2, operations: 2, value: false },
+  { name: 'Post im Briefkasten', id: 1001, valueType: 2, subType: 2, value: false },
+  { name: 'Mülltonne', id: 1002, valueType: 16, subType: 29, list: 'keine;Gelber Sack;Biotonne', value: 0 },
+  { name: 'Hinweis', id: 1003, valueType: 20, subType: 11, value: 'Hintertür offen' },
+  { name: 'Regenmenge heute', id: 1004, valueType: 4, subType: 0, unit: 'mm', value: 1.5 },
+];
+const PROGRAMS = [{ id: 2001, name: 'Rollläden runter' }];
 
 const param = (type: string, operations: number, extra: Record<string, RpcValue> = {}): RpcValue => ({ TYPE: type, OPERATIONS: operations, UNIT: '', ...extra });
 const MAINTENANCE: Record<string, RpcValue> = { UNREACH: param('BOOL', 5), LOWBAT: param('BOOL', 5), RSSI_DEVICE: param('INTEGER', 5, { UNIT: 'dBm' }) };
@@ -72,6 +96,15 @@ export async function startStandIn(port = 0): Promise<StandIn> {
   const written: StandIn['written'] = [];
   let registrations = 0;
   let login: string | undefined;
+  let offset = 0;
+  const clock = () => Math.floor(Date.now() / 1000) + offset;
+  /** Wann jeder Wert zuletzt gemeldet wurde, nach der Uhr der Zentrale. */
+  const stamps = new Map<string, number>();
+  const stamp = (name: string) => void stamps.set(name, clock());
+  const rega = new Map(REGA.map((entry) => [entry.id ? `sysvar.${entry.id}` : entry.name, { ...entry }]));
+  const regaWritten: StandIn['regaWritten'] = [];
+  let lastValueCount = 0;
+  let noTimestamps = false;
 
   const answer = (method: string, params: RpcValue[]): RpcValue => {
     const channel = DEVICES.find((entry) => entry.address === params[0]);
@@ -98,7 +131,10 @@ export async function startStandIn(port = 0): Promise<StandIn> {
         if (!channel || !described) throw new Fault(-5, 'Unknown parameter');
         if (!((described.OPERATIONS ?? 0) & 2)) throw new Fault(-6, 'Operation not supported');
         written.push({ address: channel.address, key, value: params[2]! });
-        if (described.TYPE !== 'ACTION' && key !== 'ON_TIME') values.get(channel.address)![key] = params[2]!;
+        if (described.TYPE !== 'ACTION' && key !== 'ON_TIME') {
+          values.get(channel.address)![key] = params[2]!;
+          stamp(`${channel.address}.${key}`);
+        }
         return '';
       }
       case 'init':
@@ -124,20 +160,53 @@ export async function startStandIn(port = 0): Promise<StandIn> {
       if (request.url?.startsWith('/tclrega.exe')) {
         calls.set('rega', (calls.get('rega') ?? 0) + 1);
         if (regaDown) return void response.writeHead(503).end();
-        // Der Stand aller Werte, wie ihn die Logikschicht als Text nennt: Wahrheitswerte ausgeschrieben, Kommazahlen sechsstellig
-        if (Buffer.concat(chunks).toString('utf8').includes('ID_DATAPOINTS')) {
-          const lines = ['Anwesenheit\ttrue', 'AL-NEQ0000001:0.DEVICE_UNREACH\tfalse'];
+        const source = Buffer.concat(chunks).toString('latin1');
+        const MARK = '\n\t~';
+        const reply = (records: string[]) => send(`${records.map((record) => MARK + record).join('')}${MARK}end\r\n<xml><exec>/tclrega.exe</exec></xml>`, 'text/plain');
+        const asText = (value: RegaValue, valueType?: number) => (typeof value === 'boolean' ? String(value) : valueType === 4 ? Number(value).toFixed(6) : String(value));
+        if (noTimestamps && source.includes('Timestamp()')) return send(`${MARK}now\t${clock()}\r\n<xml><exec>/tclrega.exe</exec></xml>`, 'text/plain');
+        // Setzen oder Ausführen: dom.GetObject(…).State(…) oder .ProgramExecute()
+        const target = /dom\.GetObject\(("[^"]*"|\d+)\)/.exec(source)?.[1];
+        if (target && (source.includes('.State(') || source.includes('.ProgramExecute()'))) {
+          const value = source.includes('.ProgramExecute()') ? '' : /\.State\((.*)\); Write/.exec(source)![1]!;
+          regaWritten.push({ object: target, value });
+          const key = target.startsWith('"') ? target.slice(1, -1) : `sysvar.${target}`;
+          const entry = rega.get(key);
+          const program = PROGRAMS.some((each) => String(each.id) === target);
+          if (entry && value) {
+            entry.value = value === 'true' ? true : value === 'false' ? false : value.startsWith('"') ? (JSON.parse(value) as string) : Number(value);
+            stamp(key);
+          }
+          return reply(entry || program ? ['ok'] : []);
+        }
+        // Was nur die Logikschicht kennt
+        if (source.includes('ID_PROGRAMS')) {
+          return reply([
+            ...REGA.filter((entry) => !entry.id).map((entry) => `dp\t${entry.valueType}\t${entry.subType}\t${entry.operations}\t${entry.unit ?? ''}\t${entry.list ?? ''}\t${entry.name}`),
+            ...REGA.filter((entry) => entry.id).map((entry) => `sysvar\t${entry.id}\t${entry.valueType}\t${entry.subType}\t${entry.unit ?? ''}\t${entry.list ?? ''}\t${entry.name}`),
+            ...PROGRAMS.map((entry) => `program\t${entry.id}\t${entry.name}`),
+          ]);
+        }
+        // Der Stand der Werte, wie ihn die Logikschicht als Text nennt: Wahrheitswerte ausgeschrieben, Kommazahlen sechsstellig – mit `since` nur das seither Gemeldete
+        if (source.includes('ID_DATAPOINTS')) {
+          const since = /integer since = (\d+);/.exec(source)?.[1];
+          const fresh = (name: string) => since === undefined || (stamps.get(name) ?? 0) >= Number(since);
+          const records = since === undefined ? [] : [`now\t${clock()}`];
+          if (fresh('Anwesenheit')) records.push('Anwesenheit\ttrue', 'AL-NEQ0000001:0.DEVICE_UNREACH\tfalse');
           for (const entry of DEVICES) {
             for (const [key, value] of Object.entries(values.get(entry.address)!)) {
+              if (!fresh(`${entry.address}.${key}`)) continue;
               const type = (entry.description[key] as { TYPE?: string }).TYPE;
-              lines.push(`Platzhalter.${entry.address}.${key}\t${typeof value === 'boolean' ? String(value) : type === 'FLOAT' ? Number(value).toFixed(6) : String(value)}`);
+              records.push(`Platzhalter.${entry.address}.${key}\t${typeof value === 'boolean' ? String(value) : type === 'FLOAT' ? Number(value).toFixed(6) : String(value)}`);
             }
-            for (const key of Object.keys(entry.description)) if (!(key in values.get(entry.address)!)) lines.push(`Platzhalter.${entry.address}.${key}\t`);
+            if (since === undefined) for (const key of Object.keys(entry.description)) if (!(key in values.get(entry.address)!)) records.push(`Platzhalter.${entry.address}.${key}\t`);
           }
-          return send(`${lines.join('\r\n')}\r\n<xml><exec>/tclrega.exe</exec></xml>`, 'text/plain');
+          for (const [key, entry] of rega) if (fresh(key)) records.push(`${key}\t${asText(entry.value, entry.valueType)}`);
+          lastValueCount = records.length - (since === undefined ? 0 : 1);
+          return reply(records);
         }
         // Die Namen der Kanäle, wie sie das Namensskript ausgibt, samt dem Anhang der echten Zentrale
-        return send(`${DEVICES.map((entry) => `${entry.address}\t${entry.name}`).join('\r\n')}\r\n<xml><exec>/tclrega.exe</exec><sessionId></sessionId></xml>`, 'text/plain');
+        return send(`${[...DEVICES, { address: 'CUX2801001:1', name: 'Gartenpumpe' }].map((entry) => `${entry.address}\t${entry.name}`).join('\r\n')}\r\n<xml><exec>/tclrega.exe</exec><sessionId></sessionId></xml>`, 'text/plain');
       }
       try {
         const { method, params } = decodeCall(Buffer.concat(chunks).toString('utf8'));
@@ -154,7 +223,18 @@ export async function startStandIn(port = 0): Promise<StandIn> {
     host: '127.0.0.1',
     port: (server.address() as AddressInfo).port,
     written,
-    set: (address, key, value) => void (values.get(address)![key] = value),
+    set: (address, key, value) => {
+      values.get(address)![key] = value;
+      stamp(`${address}.${key}`);
+    },
+    setRega: (name, value) => {
+      rega.get(name)!.value = value;
+      stamp(name);
+    },
+    regaWritten,
+    lastValueCount: () => lastValueCount,
+    advance: (seconds) => void (offset += seconds),
+    setNoTimestamps: (none) => void (noTimestamps = none),
     registrations: () => registrations,
     calls,
     setDown: (next) => void (down = next),

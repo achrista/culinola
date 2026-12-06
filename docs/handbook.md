@@ -222,6 +222,14 @@ The `connector-homematic` plugin connects a Homematic central unit – CCU2, CCU
 
 Every value of a device becomes a datapoint, named after address, channel and value: `homematic:NEQ0370539.1.STATE` (a switch), `homematic:00111A0000BBBB.4.LEVEL` (a roller shutter, 0 to 100 %), `…​.1.ACTUAL_TEMPERATURE`. Label and unit come from the central unit; `GET /api/v1/datapoints` shows which datapoints exist. Switches can be switched, positions set and – as an entry with `"type": "cover"` in the switch panel – moved and stopped. A device that the central unit cannot currently reach appears with its last value as stale.
 
+What only the central unit's logic layer knows comes through it as well, read and written there:
+
+- **System variables** become `homematic:sysvar.<id>` with their name as label – yes/no, number with unit, value list (shown as its text) or text. They can be set; a text may span several lines.
+- **Programs** become `homematic:program.<id>`. Setting the datapoint to any value runs the program; the value itself stays `false`.
+- **Devices of other interfaces** – CUxD, the virtual devices of Homematic IP (heating groups) – appear like the others, `homematic:CUX2801001.1.STATE`, and are switched through the logic layer.
+
+The `<id>` is the number of the object in the central unit; it stays the same when a variable or program is renamed. `GET /api/v1/datapoints` lists them with their names.
+
 | Setting | Effect |
 |---|---|
 | `host` | Address of the central unit |
@@ -229,7 +237,7 @@ Every value of a device becomes a datapoint, named after address, channel and va
 | `pollSeconds` | Interval between queries, default 5 |
 | `regaPort` | Port of the central unit's logic layer (default 8181); `0` does without it |
 
-**How Culinola reads.** All values arrive in a single call to the central unit's logic layer, which keeps track of its devices' state anyway; this takes tenths of a second and is repeated every few seconds. A change at the wall switch therefore appears with a delay of a few seconds, and after switching by itself Culinola reads again immediately. If the logic layer cannot be reached (blocked on the central unit or `regaPort: 0`), Culinola queries channel by channel instead – at most every 30 seconds, because this noticeably keeps the central unit busy – and the datapoints are named after their address.
+**How Culinola reads.** All values arrive in a single call to the central unit's logic layer, which keeps track of its devices' state anyway. It names only what has changed since the previous call – usually nothing – so the call stays small even at short intervals; the full state comes once after start and every 15 minutes, when the device list is read again. A central unit whose logic layer does not know the time stamps for this delivers the full state every time instead. A change at the wall switch therefore appears with a delay of a few seconds, and after switching by itself Culinola reads again immediately. If the logic layer cannot be reached (blocked on the central unit or `regaPort: 0`), Culinola queries channel by channel instead – at most every 30 seconds, because this noticeably keeps the central unit busy – and the datapoints are named after their address.
 
 **Deliberately not:** The central unit could also report changes on its own, as other connections use it. For that it would have to be able to reach Culinola – and if it fails to (wrong address, firewall, container without port forwarding), its device interface hangs until it is restarted; nothing in the whole house can then be switched. The connector therefore establishes all connections itself and does not register anywhere on the central unit.
 

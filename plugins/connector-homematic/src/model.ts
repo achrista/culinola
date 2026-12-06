@@ -34,6 +34,11 @@ export interface Point {
   factor: number;
   writable: boolean;
   valueList?: string[];
+  /**
+   * Nur bei Datenpunkten, die allein die Logikschicht kennt: wie sie dort heißen. Bei Gerätewerten der Kanal samt
+   * Schnittstelle ("CUxD.CUX2801001:1"), bei Systemvariablen und Programmen die Nummer des Objekts.
+   */
+  rega?: string;
 }
 
 /** Die Werte, nach denen ein Kanal heißt: Sie tragen seinen Namen ohne Zusatz. */
@@ -160,29 +165,163 @@ export function parseNames(output: string): Map<string, string> {
 }
 
 /**
- * Das Skript, mit dem die Zentrale den Stand aller Werte in einem Zug nennt – je Zeile "Schnittstelle.Adresse.Wert",
- * Tabulator, Stand. Ihre Logikschicht führt den Stand ohnehin mit; das kostet sie einen Bruchteil dessen, was
- * eine Abfrage Kanal für Kanal kostet.
+ * Trennt in der Ausgabe der Skripte die Einträge. Ein Zeilenumbruch allein genügt nicht: Der Text einer
+ * Systemvariable darf selbst Zeilen haben.
  */
-export const VALUES_SCRIPT = 'string id; foreach(id, dom.GetObject(ID_DATAPOINTS).EnumUsedIDs()) { var d = dom.GetObject(id); if (d) { WriteLine(d.Name() # "\\t" # d.Value()); } }';
+const MARK = '\n\t~';
+/** So steht die Marke im Skript. */
+const MARK_IN_SCRIPT = '"\\n\\t~"';
+/** Der letzte Eintrag jeder Ausgabe: Fehlt er, hat die Logikschicht das Skript unterwegs abgebrochen. */
+const END = `Write(${MARK_IN_SCRIPT} # "end");`;
 
-/** Liest die Antwort: Kennung des Datenpunkts und sein Stand als Text. Systemwerte ohne Geräteadresse bleiben draußen. */
-export function parseValues(output: string): Map<string, string> {
-  const values = new Map<string, string>();
-  for (const line of output.split('<xml>')[0]!.split(/\r?\n/)) {
-    const tab = line.indexOf('\t');
-    const name = tab < 0 ? '' : line.slice(0, tab);
-    const first = name.indexOf('.');
-    const last = name.lastIndexOf('.');
-    // "BidCos-RF.NEQ0370539:1.STATE": vorn die Schnittstelle, hinten der Name des Werts, dazwischen die Adresse
-    if (first < 0 || last <= first || !name.slice(first + 1, last).includes(':')) continue;
-    values.set(pointId(name.slice(first + 1, last), name.slice(last + 1)), line.slice(tab + 1).trim());
-  }
-  return values;
+/**
+ * Die Einträge einer Ausgabe, je Eintrag die Felder zwischen den Tabulatoren. `complete` sagt, ob das Skript bis
+ * zum Ende gelaufen ist; was danach kommt – die Zentrale hängt einen XML-Anhang an –, gehört nicht dazu.
+ */
+export function parseRecords(output: string): { records: string[][]; complete: boolean } {
+  const end = output.indexOf(`${MARK}end`);
+  const body = end < 0 ? output : output.slice(0, end);
+  return { records: body.split(MARK).slice(1).map((record) => record.split('\t')), complete: end >= 0 };
 }
+
+/**
+ * Das Skript, mit dem die Zentrale den Stand der Werte in einem Zug nennt – der Gerätewerte als
+ * "Schnittstelle.Adresse.Wert", der Systemvariablen als "sysvar.Nummer". Ihre Logikschicht führt den Stand ohnehin
+ * mit; das kostet sie einen Bruchteil dessen, was eine Abfrage Kanal für Kanal kostet.
+ *
+ * Mit `since` (Sekunden seit 1970 nach der Uhr der Zentrale) nennt sie nur, was seither gemeldet wurde, und vorweg
+ * ihre eigene Uhrzeit: Die meiste Zeit ist die Antwort dann leer. Ohne `since` nennt sie alles – für Zentralen,
+ * deren Logikschicht die Zeitstempel nicht kennt.
+ */
+export function valuesScript(since?: number): string {
+  // Ohne `since` ohne Bedingung – ein Block ohne `if` ist im Skript der Zentrale nicht vorgesehen
+  const when = (object: string, then: string) => (since === undefined ? then : `if (${object}.Timestamp().ToInteger() >= since) { ${then} }`);
+  return [
+    since === undefined ? 'string id;' : `integer since = ${Math.max(0, Math.floor(since))}; string id; Write(${MARK_IN_SCRIPT} # "now\\t" # system.Date("%F %T").ToTime().ToInteger());`,
+    `foreach(id, dom.GetObject(ID_DATAPOINTS).EnumUsedIDs()) { var d = dom.GetObject(id); if (d) { ${when('d', `Write(${MARK_IN_SCRIPT} # d.Name() # "\\t" # d.Value());`)} } }`,
+    `foreach(id, dom.GetObject(ID_SYSTEM_VARIABLES).EnumUsedIDs()) { var s = dom.GetObject(id); if (s) { ${when('s', `Write(${MARK_IN_SCRIPT} # "sysvar." # id # "\\t" # s.Value());`)} } }`,
+    END,
+  ].join(' ');
+}
+
+/** Gerätename aus der Logikschicht zerlegt: "BidCos-RF.NEQ0370539:1.STATE" – Schnittstelle, Adresse, Name des Werts. */
+function splitName(name: string): { iface: string; address: string; key: string } | undefined {
+  const first = name.indexOf('.');
+  const last = name.lastIndexOf('.');
+  // Systemwerte ohne Geräteadresse ("Anwesenheit", "AL-NEQ1:0.DEVICE_UNREACH") passen nicht
+  if (first < 1 || last <= first || !name.slice(first + 1, last).includes(':')) return undefined;
+  return { iface: name.slice(0, first), address: name.slice(first + 1, last), key: name.slice(last + 1) };
+}
+
+/**
+ * Liest die Antwort auf `valuesScript`: Kennung des Datenpunkts und sein Stand als Text, dazu die Uhrzeit der
+ * Zentrale, wenn nach ihr gefragt war.
+ */
+export function parseValues(output: string): { values: Map<string, string>; now?: number; complete: boolean } {
+  const { records, complete } = parseRecords(output);
+  const values = new Map<string, string>();
+  let now: number | undefined;
+  for (const [name = '', ...rest] of records) {
+    const text = rest.join('\t').trim();
+    if (name === 'now') {
+      if (/^\d+$/.test(text)) now = Number(text);
+    } else if (/^sysvar\.\d+$/.test(name)) values.set(name, text);
+    else {
+      const parts = splitName(name);
+      if (parts && rest.length) values.set(pointId(parts.address, parts.key), text);
+    }
+  }
+  return { values, ...(now !== undefined ? { now } : {}), complete };
+}
+
+/**
+ * Die Schnittstellen, deren Geräte Culinola über XML-RPC liest. Alles andere – CUxD, die virtuellen Geräte von
+ * Homematic IP – kennt nur die Logikschicht.
+ */
+const OWN_INTERFACES = ['BidCos-RF', 'HmIP-RF', 'BidCos-Wired'];
+
+/**
+ * Das Skript, mit dem die Logikschicht nennt, was die Geräteschnittstellen nicht kennen: die Gerätewerte der
+ * übrigen Schnittstellen, die Systemvariablen und die Programme – je mit Art, Einheit und Auswahltexten.
+ */
+export const OBJECTS_SCRIPT = [
+  'string id; string n;',
+  `foreach(id, dom.GetObject(ID_DATAPOINTS).EnumUsedIDs()) { var d = dom.GetObject(id); if (d) { n = d.Name(); if (${OWN_INTERFACES.map((name) => `(n.Find("${name}.") != 0)`).join(' && ')} && (n.Find(":") > 0)) { Write(${MARK_IN_SCRIPT} # "dp\\t" # d.ValueType() # "\\t" # d.ValueSubType() # "\\t" # d.Operations() # "\\t" # d.ValueUnit() # "\\t" # d.ValueList() # "\\t" # n); } } }`,
+  `foreach(id, dom.GetObject(ID_SYSTEM_VARIABLES).EnumUsedIDs()) { var s = dom.GetObject(id); if (s) { Write(${MARK_IN_SCRIPT} # "sysvar\\t" # id # "\\t" # s.ValueType() # "\\t" # s.ValueSubType() # "\\t" # s.ValueUnit() # "\\t" # s.ValueList() # "\\t" # s.Name()); } }`,
+  `foreach(id, dom.GetObject(ID_PROGRAMS).EnumUsedIDs()) { var p = dom.GetObject(id); if (p) { Write(${MARK_IN_SCRIPT} # "program\\t" # id # "\\t" # p.Name()); } }`,
+  END,
+].join(' ');
+
+/** Die Art eines Werts nach den Zahlen der Logikschicht – dieselben Namen, die die Geräteschnittstellen benutzen. */
+function regaType(valueType: string, subType: string): string {
+  if (valueType === '2') return 'BOOL';
+  if (valueType === '4') return 'FLOAT';
+  if (valueType === '16' && subType === '29') return 'ENUM';
+  if (valueType === '8' || valueType === '16') return 'INTEGER';
+  return 'STRING';
+}
+
+const listOf = (text: string) => (text.trim() ? text.split(';') : undefined);
+
+/**
+ * Liest die Antwort auf `OBJECTS_SCRIPT` und macht daraus Datenpunkte: Gerätewerte wie die der
+ * Geräteschnittstellen, Systemvariablen als "sysvar.Nummer", Programme als "program.Nummer". `names` sind die
+ * Namen der Kanäle.
+ */
+export function regaPointsFrom(output: string, names: Map<string, string>): { points: Point[]; complete: boolean } {
+  const { records, complete } = parseRecords(output);
+  const points: Point[] = [];
+  for (const [kind, ...fields] of records) {
+    if (kind === 'dp') {
+      const [valueType = '', subType = '', operations = '', unit = '', list = '', ...name] = fields;
+      const parts = splitName(name.join('\t').trim());
+      if (!parts) continue;
+      const channel: Channel = { address: parts.address, type: '', parentType: '', version: 0 };
+      const param: Param = { key: parts.key, type: regaType(valueType, subType), operations: Number(operations) || 0, ...(unit.trim() ? { unit: unit.trim() } : {}), ...(listOf(list) ? { valueList: listOf(list)! } : {}) };
+      for (const point of pointsOf(channel, [param], names.get(parts.address))) points.push({ ...point, rega: `${parts.iface}.${parts.address}` });
+    } else if (kind === 'sysvar') {
+      const [id = '', valueType = '', subType = '', unit = '', list = '', ...name] = fields;
+      const label = name.join('\t').trim();
+      if (!/^\d+$/.test(id) || !label) continue;
+      const type = regaType(valueType, subType);
+      points.push({ id: `sysvar.${id}`, address: '', key: 'VALUE', type, label, factor: 1, writable: true, rega: id, ...(unit.trim() ? { unit: unit.trim() } : {}), ...(type === 'ENUM' && listOf(list) ? { valueList: listOf(list)! } : {}) });
+    } else if (kind === 'program') {
+      const [id = '', ...name] = fields;
+      const label = name.join('\t').trim();
+      if (/^\d+$/.test(id) && label) points.push({ id: `program.${id}`, address: '', key: 'PROGRAM', type: 'PROGRAM', label, factor: 1, writable: true, rega: id });
+    }
+  }
+  return { points, complete };
+}
+
+/** Ein Wert als Ausdruck im Skript der Logikschicht. */
+function literal(value: RpcValue | RpcDouble): string {
+  if (value instanceof RpcDouble) return Number.isFinite(value.value) ? String(Number(value.value.toFixed(6))) : '0';
+  if (typeof value === 'boolean') return value ? 'true' : 'false';
+  if (typeof value === 'number') return String(Math.round(value));
+  return `"${String(value).replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\r?\n/g, '\\n')}"`;
+}
+
+/**
+ * Das Skript, das einen Datenpunkt der Logikschicht setzt – oder ein Programm ausführt. Es meldet "ok", wenn es
+ * das Objekt gefunden hat.
+ */
+export function writeScript(point: Pick<Point, 'id' | 'key' | 'type' | 'factor' | 'valueList' | 'writable' | 'rega'>, value: DatapointValue): string {
+  const done = `Write(${MARK_IN_SCRIPT} # "ok"); } ${END}`;
+  if (point.type === 'PROGRAM') return `var o = dom.GetObject(${point.rega}); if (o) { o.ProgramExecute(); ${done}`;
+  const target = toRpc(point, value);
+  if (target.key === point.key && !point.writable) throw new InvalidInput(`Der Datenpunkt "${point.id}" lässt sich nicht setzen.`);
+  const object = point.id.startsWith('sysvar.') ? point.rega : `"${point.rega}.${target.key}"`;
+  return `var o = dom.GetObject(${object}); if (o) { o.State(${literal(target.value)}); ${done}`;
+}
+
+/** Ob das Skript zum Setzen sein Objekt gefunden hat. */
+export const written = (output: string) => parseRecords(output).records.some(([kind]) => kind === 'ok');
 
 /** Ein Stand, wie ihn die Logikschicht als Text nennt, in der Art des Datenpunkts. Leer heißt: kein Stand. */
 export function fromText(point: Pick<Point, 'type' | 'factor' | 'valueList'>, text: string): DatapointValue | undefined {
+  // Ein leerer Text ist ein Stand, eine leere Zahl nicht
+  if (point.type === 'STRING') return text;
   if (text === '') return undefined;
   if (point.type === 'BOOL') return text === 'true' ? true : text === 'false' ? false : undefined;
   if (point.type === 'FLOAT' || point.type === 'INTEGER' || point.type === 'ENUM') return Number.isFinite(Number(text)) ? toValue(point, Number(text)) : undefined;
