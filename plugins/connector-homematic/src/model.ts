@@ -243,10 +243,12 @@ const OWN_INTERFACES = ['BidCos-RF', 'HmIP-RF', 'BidCos-Wired'];
 /**
  * Das Skript, mit dem die Logikschicht nennt, was die Geräteschnittstellen nicht kennen: die Gerätewerte der
  * übrigen Schnittstellen, die Systemvariablen und die Programme – je mit Art, Einheit und Auswahltexten.
+ * Gerätewerte heißen "Schnittstelle.Adresse:Kanal.Wert"; die Servicemeldungen ("AL-NEQ1:0.STICKY_UNREACH") haben
+ * den Doppelpunkt vor dem ersten Punkt und bleiben draußen – eine CCU3 hat davon Hunderte.
  */
 export const OBJECTS_SCRIPT = [
   'string id; string n;',
-  `foreach(id, dom.GetObject(ID_DATAPOINTS).EnumUsedIDs()) { var d = dom.GetObject(id); if (d) { n = d.Name(); if (${OWN_INTERFACES.map((name) => `(n.Find("${name}.") != 0)`).join(' && ')} && (n.Find(":") > 0)) { Write(${MARK_IN_SCRIPT} # "dp\\t" # d.ValueType() # "\\t" # d.ValueSubType() # "\\t" # d.Operations() # "\\t" # d.ValueUnit() # "\\t" # d.ValueList() # "\\t" # n); } } }`,
+  `foreach(id, dom.GetObject(ID_DATAPOINTS).EnumUsedIDs()) { var d = dom.GetObject(id); if (d) { n = d.Name(); if (${OWN_INTERFACES.map((name) => `(n.Find("${name}.") != 0)`).join(' && ')} && (n.Find(".") > 0) && (n.Find(".") < n.Find(":"))) { Write(${MARK_IN_SCRIPT} # "dp\\t" # d.ValueType() # "\\t" # d.ValueSubType() # "\\t" # d.Operations() # "\\t" # d.ValueUnit() # "\\t" # d.ValueList() # "\\t" # n); } } }`,
   `foreach(id, dom.GetObject(ID_SYSTEM_VARIABLES).EnumUsedIDs()) { var s = dom.GetObject(id); if (s) { Write(${MARK_IN_SCRIPT} # "sysvar\\t" # id # "\\t" # s.ValueType() # "\\t" # s.ValueSubType() # "\\t" # s.ValueUnit() # "\\t" # s.ValueList() # "\\t" # s.Name()); } }`,
   `foreach(id, dom.GetObject(ID_PROGRAMS).EnumUsedIDs()) { var p = dom.GetObject(id); if (p) { Write(${MARK_IN_SCRIPT} # "program\\t" # id # "\\t" # p.Name()); } }`,
   END,

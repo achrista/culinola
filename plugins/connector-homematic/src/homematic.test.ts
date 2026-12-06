@@ -150,6 +150,7 @@ describe('Geräte und Werte der Zentrale', () => {
     for (const script of [delta, all, OBJECTS_SCRIPT]) expect(script.endsWith('Write("\\n\\t~" # "end");'), script).toBe(true);
     // Die Geräte der Geräteschnittstellen fragt das Skript für die übrigen Objekte nicht mit ab
     expect(OBJECTS_SCRIPT).toContain('(n.Find("HmIP-RF.") != 0)');
+    expect(OBJECTS_SCRIPT).toContain('(n.Find(".") < n.Find(":"))');
   });
 
   it('macht aus Systemvariablen, Programmen und Geräten anderer Schnittstellen Datenpunkte', () => {
